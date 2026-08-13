@@ -1,18 +1,34 @@
 import asyncio
 import hashlib
+import json
+import logging
+import os
 import re
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
 import feedparser
 import httpx
+import google.generativeai as genai
 from dateutil import parser as dateparser
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-app = FastAPI(title="Cronkite API")
+logger = logging.getLogger("cronkite")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if api_key:
+        genai.configure(api_key=api_key)
+    yield
+
+
+app = FastAPI(title="Cronkite API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,6 +39,21 @@ app.add_middleware(
 
 _cache: dict = {}
 CACHE_TTL = 1800  # 30 minutes
+
+_explain_cache: dict = {}
+EXPLAIN_TTL = 86400  # 24h — explanations are stable
+
+
+class Prerequisite(BaseModel):
+    concept: str
+    description: str
+
+
+class ExplainResult(BaseModel):
+    simple: str
+    intermediate: str
+    technical: str
+    prerequisites: list[Prerequisite]
 
 
 class FeedItem(BaseModel):
@@ -49,12 +80,10 @@ CATEGORY_MAP = {
     "cs.CL": "LLMs",
     "cs.AI": "LLMs",
     "cs.LG": "LLMs",
-    "cs.RO": "RL",
     "cs.CV": "Vision",
     "cs.DC": "Systems",
     "cs.AR": "Systems",
     "stat.ML": "Theory",
-    "cs.NE": "LLMs",
 }
 
 KEYWORD_TAGS = {
@@ -133,7 +162,7 @@ async def fetch_arxiv() -> list[FeedItem]:
     )
     async with httpx.AsyncClient(timeout=30) as client:
         resp = await client.get(url)
-    feed = feedparser.parse(resp.text)
+    feed = await asyncio.to_thread(feedparser.parse, resp.text)
 
     items = []
     for i, entry in enumerate(feed.entries):
@@ -168,6 +197,7 @@ async def fetch_arxiv() -> list[FeedItem]:
                 arxiv_id=arxiv_id,
             ))
         except Exception:
+            logger.exception("Failed to parse arXiv entry %d", i)
             continue
 
     return items
@@ -219,6 +249,7 @@ async def fetch_hf_daily_papers() -> list[FeedItem]:
                 arxiv_id=arxiv_id or None,
             ))
         except Exception:
+            logger.exception("Failed to parse HF paper %d", i)
             continue
 
     return items
@@ -264,6 +295,55 @@ async def get_feed():
         return all_items
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/explain/{item_id}", response_model=ExplainResult)
+async def explain_paper(item_id: str):
+    now = time.time()
+    if item_id in _explain_cache and now - _explain_cache[item_id]["ts"] < EXPLAIN_TTL:
+        return _explain_cache[item_id]["data"]
+
+    feed_data = _cache.get("feed", {}).get("data")
+    if not feed_data:
+        feed_data = await get_feed()
+    item = next((i for i in feed_data if i.id == item_id), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="Paper not found.")
+
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise HTTPException(status_code=503, detail="GEMINI_API_KEY not configured.")
+
+    model = genai.GenerativeModel("gemini-2.0-flash")
+    prompt = f"""Research paper title: {item.title}
+Abstract: {item.abstract}
+
+Produce three explanations at different reading levels plus prerequisite concepts. Respond with ONLY valid JSON, no markdown:
+{{
+  "simple": "2-3 sentences, zero jargon, for someone with no technical background",
+  "intermediate": "3-4 sentences for someone technically literate but new to AI/ML",
+  "technical": "3-4 sentences for someone with ML basics, focusing on the key contribution",
+  "prerequisites": [
+    {{"concept": "name", "description": "one sentence: what it is and why it matters for this paper"}},
+    {{"concept": "name", "description": "..."}},
+    {{"concept": "name", "description": "..."}}
+  ]
+}}"""
+
+    try:
+        response = await model.generate_content_async(prompt)
+        raw = response.text.strip()
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start == -1 or end <= start:
+            raise ValueError("no JSON object in model response")
+        parsed = json.loads(raw[start:end])
+        result = ExplainResult(**parsed)
+    except (json.JSONDecodeError, ValidationError, ValueError) as e:
+        logger.exception("Failed to parse explanation response")
+        raise HTTPException(status_code=503, detail=f"Failed to generate explanation: {e}")
+
+    _explain_cache[item_id] = {"ts": now, "data": result}
+    return result
 
 
 @app.get("/api/health")

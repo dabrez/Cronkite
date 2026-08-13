@@ -3,6 +3,7 @@
 import { useState } from "react";
 import type { FeedItem, RelevanceValue } from "@/lib/types";
 import RelevanceBubble from "./RelevanceBubble";
+import ExplainDrawer from "./ExplainDrawer";
 
 const TYPE_STYLES: Record<string, { label: string; color: string }> = {
   paper:   { label: "PAPER",   color: "#60a5fa" },
@@ -17,6 +18,7 @@ interface Props {
 
 export default function FeedCard({ item, onRate }: Props) {
   const [expanded, setExpanded] = useState(false);
+  const [showExplain, setShowExplain] = useState(false);
   const t = TYPE_STYLES[item.type] ?? TYPE_STYLES.paper;
 
   return (
@@ -172,7 +174,7 @@ export default function FeedCard({ item, onRate }: Props) {
           alignItems: "center",
         }}
       >
-        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
           {item.tags.map((tag) => (
             <span
               key={tag}
@@ -187,12 +189,32 @@ export default function FeedCard({ item, onRate }: Props) {
               {tag}
             </span>
           ))}
+          <button
+            onClick={() => setShowExplain(!showExplain)}
+            style={{
+              background: showExplain ? "rgba(96,165,250,0.12)" : "transparent",
+              border: showExplain
+                ? "1px solid rgba(96,165,250,0.25)"
+                : "1px solid rgba(255,255,255,0.08)",
+              borderRadius: "4px",
+              padding: "2px 8px",
+              cursor: "pointer",
+              fontSize: "11px",
+              fontFamily: "monospace",
+              color: showExplain ? "#60a5fa" : "rgba(255,255,255,0.3)",
+              transition: "all 0.12s",
+            }}
+          >
+            {showExplain ? "close" : "explain"}
+          </button>
         </div>
         <RelevanceBubble
           value={item.relevance ?? null}
           onChange={(v) => onRate(item.id, item.tags, v)}
         />
       </div>
+
+      {showExplain && <ExplainDrawer itemId={item.id} />}
     </div>
   );
 }

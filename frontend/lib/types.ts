@@ -1,5 +1,17 @@
 export type RelevanceValue = 2 | 1 | -1 | null;
 
+export interface Prerequisite {
+  concept: string;
+  description: string;
+}
+
+export interface ExplainResult {
+  simple: string;
+  intermediate: string;
+  technical: string;
+  prerequisites: Prerequisite[];
+}
+
 export interface FeedItem {
   id: string;
   type: "paper" | "blog" | "release";
